@@ -1,6 +1,7 @@
 """Health endpoints, shaped for an uptime monitor such as Uptime Kuma.
 
-/health                          liveness (public): the process is up and app.db opens.
+/health                          liveness (public): the process is up and app.db opens;
+                                 also reports the wacli version.
 /health/integrations             deep check, aggregated over every linked account.
 /health/whatsapp                 the same, for the single "whatsapp" integration.
 /health/whatsapp/<connection_id> one specific link, by its id.
@@ -117,7 +118,9 @@ async def health_live():
     """Liveness: the process is up and the database opens."""
     try:
         await _db_ok()
-        return {"status": "ok"}
+        # WhatsApp rejects an outdated client (405) and the sync then stops
+        # silently, so let a dashboard compare this with the latest release.
+        return {"status": "ok", "wacli": await wacli_client.version()}
     except Exception as e:  # noqa: BLE001
         return JSONResponse(status_code=503,
                             content={"status": "down", "detail": str(e)})

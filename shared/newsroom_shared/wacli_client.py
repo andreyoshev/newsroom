@@ -95,3 +95,33 @@ async def doctor(state_dir: str) -> dict[str, Any] | None:
         return await _run(state_dir, "doctor", timeout=8.0)
     except WacliError:
         return None
+
+
+_version: str | None = None
+
+
+async def version() -> str | None:
+    """Version of the wacli binary (`0.30.2`); None when it cannot be read.
+
+    It never changes within an image, so a successful answer is cached.
+    """
+    global _version
+    if _version is None:
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "wacli", "--version",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+        except OSError:
+            return None
+        try:
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=5.0)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            return None
+        words = out.decode(errors="replace").split()
+        if proc.returncode == 0 and words:
+            _version = words[-1]
+    return _version
