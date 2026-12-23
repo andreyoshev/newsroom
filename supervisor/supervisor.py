@@ -12,6 +12,10 @@ database, with no IPC at all:
                               `wacli auth` can re-link the account;
   link missing from the query stop the child.
 
+Each child's event stream is followed to know whether it is really online; the
+result goes to a small file next to the store (newsroom_shared.sync_state),
+where the health endpoints and the dashboard pick it up.
+
 Its own configuration — poll interval, sync caps — comes from app_settings and
 is re-read every pass, so changing it on /settings takes effect within seconds
 and never needs a restart.
@@ -20,6 +24,7 @@ and never needs a restart.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import signal
@@ -27,7 +32,7 @@ import time
 from dataclasses import dataclass
 
 from newsroom_shared import db as dbm
-from newsroom_shared import settings_store
+from newsroom_shared import settings_store, sync_state
 
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s %(levelname)s supervisor %(message)s"
@@ -37,6 +42,12 @@ log = logging.getLogger("supervisor")
 BACKOFF_BASE = 2.0
 BACKOFF_MAX = 300.0
 HEALTHY_UPTIME = 60.0  # a child that lived longer than this resets its backoff
+EVENT_LINE_LIMIT = 1024 * 1024
+
+# wacli events that change the connection state; everything else is only logged.
+ONLINE_EVENTS = {"connected"}
+OFFLINE_EVENTS = {"disconnected", "stream_replaced", "stale", "logged_out", "stopping"}
+QUIET_EVENTS = {"progress"}  # one every few messages, not worth a log line
 
 
 @dataclass
@@ -44,6 +55,7 @@ class Child:
     proc: asyncio.subprocess.Process
     state_dir: str
     started_at: float
+    watcher: asyncio.Task | None = None  # keeps a reference, or the task may be collected
 
 
 _children: dict[str, Child] = {}
@@ -62,12 +74,57 @@ def _child_env(state_dir: str, conf: dict[str, str]) -> dict[str, str]:
     return env
 
 
+def _record(state_dir: str, *, connected: bool, reason: str) -> None:
+    try:
+        sync_state.write(state_dir, connected=connected, reason=reason)
+    except OSError:
+        log.exception("could not record sync state in %s", state_dir)
+
+
+async def _watch(user_id: str, child: Child) -> None:
+    """Follow one child's stderr: relay it to the log, track the connection."""
+    stream = child.proc.stderr
+    assert stream is not None
+    while True:
+        try:
+            raw = await stream.readline()
+        except ValueError:  # a line over EVENT_LINE_LIMIT; the reader has dropped it
+            continue
+        if not raw:
+            return
+        line = raw.decode(errors="replace").strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+            name = event["event"]
+        except (ValueError, KeyError, TypeError):
+            log.info("user=%s wacli: %s", user_id, line[:500])
+            continue
+        if name not in QUIET_EVENTS:
+            data = json.dumps(event.get("data") or {}, ensure_ascii=False)
+            log.info("user=%s wacli %s %s", user_id, name, data[:500])
+        # A child that is being stopped or replaced no longer speaks for the account.
+        if _children.get(user_id) is not child:
+            continue
+        if name in ONLINE_EVENTS:
+            _record(child.state_dir, connected=True, reason=name)
+        elif name in OFFLINE_EVENTS:
+            _record(child.state_dir, connected=False, reason=name)
+
+
 async def _spawn(user_id: str, state_dir: str, conf: dict[str, str]) -> None:
     os.makedirs(f"{state_dir}/.local/state", exist_ok=True)
+    _record(state_dir, connected=False, reason="starting")
     proc = await asyncio.create_subprocess_exec(
-        "wacli", "sync", "--follow", env=_child_env(state_dir, conf)
+        "wacli", "--events", "sync", "--follow",
+        env=_child_env(state_dir, conf),
+        stderr=asyncio.subprocess.PIPE,
+        limit=EVENT_LINE_LIMIT,
     )
-    _children[user_id] = Child(proc=proc, state_dir=state_dir, started_at=time.monotonic())
+    child = Child(proc=proc, state_dir=state_dir, started_at=time.monotonic())
+    _children[user_id] = child
+    child.watcher = asyncio.create_task(_watch(user_id, child))
     log.info("spawned sync for user=%s pid=%s dir=%s", user_id, proc.pid, state_dir)
 
 
@@ -84,6 +141,7 @@ async def _stop(user_id: str, *, reason: str) -> None:
         except asyncio.TimeoutError:
             proc.kill()
             await proc.wait()
+    _record(child.state_dir, connected=False, reason=reason)
 
 
 def _schedule_backoff(user_id: str) -> None:
@@ -116,6 +174,7 @@ async def _reconcile(conf: dict[str, str]) -> None:
             if now - child.started_at >= HEALTHY_UPTIME:
                 _backoff.pop(user_id, None)  # lived long enough, forget the backoff
             log.warning("sync for user=%s exited code=%s", user_id, code)
+            _record(child.state_dir, connected=False, reason=f"exited code={code}")
             _schedule_backoff(user_id)
 
     # 3. Start what is missing, respecting backoff.

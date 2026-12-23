@@ -7,7 +7,8 @@
 <section class="card">
   <div class="card-head">
     <h2>WhatsApp</h2>
-    {% if status == "linked" %}<span class="pill ok">Connected</span>
+    {% if status == "linked" and online %}<span class="pill ok">Connected</span>
+    {% elif status == "linked" %}<span class="pill warn">Offline</span>
     {% elif status == "pairing" %}<span class="pill warn">Pairing</span>
     {% else %}<span class="pill muted-pill">Not connected</span>{% endif %}
   </div>
@@ -22,7 +23,10 @@
     </form>
     {% endif %}
   </div>
-  {% if status == "linked" %}
+  {% if status == "linked" and not online %}
+  <p class="muted small">The account is linked, but the sync is not reaching WhatsApp, so new
+  messages are not coming in. An outdated wacli is a common cause: rebuild the images.</p>
+  {% elif status == "linked" %}
   <p class="muted small">Chats sync in the background after linking — new groups may take a
   minute to show up in a feed.</p>
   {% else %}

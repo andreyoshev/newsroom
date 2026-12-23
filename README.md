@@ -129,8 +129,8 @@ docker compose up -d --build                  # rebuild after changes
 
 `GET /healthz` and `GET /health` are public liveness checks. The deeper ones —
 `/health/integrations`, `/health/whatsapp`, `/health/whatsapp/<connection_id>` —
-report whether each WhatsApp session is still authenticated and actually
-syncing, and answer 503 when it is not, which is what an uptime monitor wants.
+report whether each WhatsApp session is still authenticated, syncing and online
+(with three minutes of grace for reconnects), and answer 503 when it is not, which is what an uptime monitor wants.
 They sit behind the health token from Settings; the per-connection id is shown
 to its owner on the Providers page as *Monitor ID*.
 

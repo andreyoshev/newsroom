@@ -5,6 +5,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, Request
 
 from newsroom_shared import db as dbm
+from newsroom_shared import sync_state
 
 from ..deps import render, require_user
 
@@ -21,4 +22,7 @@ async def index(request: Request, user=Depends(require_user)):
             sources = await dbm.list_feed_sources(db, f["id"])
             feed_view.append({"feed": f, "source_count": len(sources)})
 
-    return await render(request, "dashboard.html", user=user, conn=conn, feeds=feed_view)
+    online = conn is not None and sync_state.is_online(sync_state.read(conn["state_dir"]))
+    return await render(
+        request, "dashboard.html", user=user, conn=conn, online=online, feeds=feed_view
+    )

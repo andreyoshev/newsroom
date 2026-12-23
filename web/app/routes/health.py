@@ -10,6 +10,9 @@
     id is not a secret — the deep endpoints sit behind the health token from
     /settings (a wrong token gets 404, not 403).
 
+Whether the sync is online comes from the supervisor, see
+newsroom_shared.sync_state: offline for longer than its grace period -> 503.
+
 "Is the token still alive" comes from `wacli doctor`, which answers even while
 a live `sync` holds the store lock:
     authenticated      the session is intact (not logged out) -> the main signal;
@@ -22,12 +25,13 @@ supervisor died -> lock_held=false -> 503.
 from __future__ import annotations
 
 import secrets
+import time
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from newsroom_shared import db as dbm
-from newsroom_shared import settings_store
+from newsroom_shared import settings_store, sync_state
 from newsroom_shared import wacli_client
 
 router = APIRouter()
@@ -51,6 +55,13 @@ async def _db_ok() -> None:
         await db.execute("SELECT 1")
 
 
+def _describe(state: dict | None) -> str:
+    if state is None:
+        return "unknown"
+    name = "connected" if state["connected"] else "disconnected"
+    return f"{name}({state['reason']}) for {max(0, time.time() - state['since']):.0f}s"
+
+
 async def _probe_connection(row) -> dict:
     """One WhatsApp link, as reported by `wacli doctor`."""
     doctor = await wacli_client.doctor(row["state_dir"])
@@ -58,15 +69,18 @@ async def _probe_connection(row) -> dict:
     available = doctor is not None                                           # wacli ran
     authorized = bool(d.get("authenticated")) and bool(d.get("linked_jid"))  # token alive
     working = bool(d.get("lock_held"))                                       # sync holds the store
-    ok = available and authorized and working
+    state = sync_state.read(row["state_dir"])
+    online = working and sync_state.is_online(state)                         # talking to WhatsApp
+    ok = available and authorized and working and online
     last_sync = (d.get("store") or {}).get("last_sync_at")
     return {
         "account": d.get("linked_jid") or row["display"] or row["user_id"],
         "connection_id": row["id"],
         "available": available, "authorized": authorized, "working": working,
+        "online": online,
         "detail": (f"authenticated={d.get('authenticated')} jid={d.get('linked_jid')} "
                    f"lock_held={d.get('lock_held')} state={d.get('connection_state')} "
-                   f"last_sync_at={last_sync}"),
+                   f"last_sync_at={last_sync} sync={_describe(state)}"),
         "ok": ok,
     }
 
@@ -74,11 +88,13 @@ async def _probe_connection(row) -> dict:
 def _aggregate(name: str, accounts: list[dict], empty_detail: str) -> dict:
     if not accounts:
         return {"name": name, "available": False, "authorized": False, "working": False,
+                "online": False,
                 "token_age_s": None, "detail": empty_detail, "ok": False, "accounts": []}
     return {"name": name,
             "available": all(a["available"] for a in accounts),
             "authorized": all(a["authorized"] for a in accounts),
             "working": all(a["working"] for a in accounts),
+            "online": all(a["online"] for a in accounts),
             "token_age_s": None,
             "detail": "; ".join(f"{a['account']}: {a['detail']}" for a in accounts),
             "ok": all(a["ok"] for a in accounts),
